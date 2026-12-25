@@ -1,0 +1,6 @@
+diff --git a/math.js b/math.js
+--- a/math.js
++++ b/math.js
+@@ -1 +1 @@
+-export function add(a, b) { return a + b; }
++export function add(a, b) { return a - b; }

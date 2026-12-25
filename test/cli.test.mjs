@@ -1,0 +1,103 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {spawn,spawnSync} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
+const cli=fileURLToPath(new URL('../bin/review-ledger.mjs',import.meta.url));
+const mock=fileURLToPath(new URL('../examples/mock-adapter.mjs',import.meta.url));
+function fixture(t,overrides={}){
+  const dir=mkdtempSync(join(tmpdir(),'review-ledger-test-'));
+  const db=join(dir,'ledger.sqlite'),e=join(dir,'change.diff'),cfg=join(dir,'policy.json'),result=join(dir,'result.json');
+  const p={maxAttempts:10,maxConcurrent:2,leaseSeconds:30,rubric:'Evidence only',reviewers:[
+    {id:'a',provider:'local',model:'m1',role:'correctness',effort:'standard'},
+    {id:'b',provider:'local',model:'m2',role:'security',effort:'standard'}],...overrides};
+  writeFileSync(cfg,JSON.stringify(p));writeFileSync(e,'diff\n+ return a - b;\n');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const run=(...args)=>spawnSync(process.execPath,[cli,...args],{cwd:dir,encoding:'utf8'});
+  const good=(...args)=>{const r=run(...args);assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
+  const bad=(...args)=>{const r=run(...args);assert.notEqual(r.status,0,r.stdout);return r.stderr;};
+  good('init',db,cfg);
+  return {dir,db,e,cfg,result,good,bad,run};
+}
+function make(f,c,extra={}) {
+  writeFileSync(f.result,JSON.stringify({evidenceSha256:c.evidenceSha256,findings:[{severity:'high',line:2,quote:'return a - b;',message:'Incorrect operation'}],...extra}));
+}
+test('manual claim, submit, deterministic report, duplicate prevention',t=>{
+  const f=fixture(t),c=f.good('claim',f.db,f.e,'sample:1','a');
+  assert.equal(c.status,'claimed');make(f,c);
+  assert.equal(f.good('submit',f.db,f.e,c.claimToken,f.result).status,'completed');
+  assert.equal(f.good('claim',f.db,f.e,'sample:1','a').status,'duplicate');
+  assert.match(f.bad('submit',f.db,f.e,c.claimToken,f.result),/completed/);
+  const report=f.good('report',f.db);
+  assert.deepEqual(report,f.good('report',f.db));
+  assert.equal(report.attempts,1);assert.equal(report.reviews[0].result.findings.length,1);
+  assert.ok(!JSON.stringify(report).includes(c.claimToken));
+});
+test('independent reviewers preserved and same anchor grouped without merging judgments',t=>{
+  const f=fixture(t);
+  for(const id of ['a','b']){const c=f.good('claim',f.db,f.e,'scope',id);make(f,c);f.good('submit',f.db,f.e,c.claimToken,f.result);}
+  const r=f.good('report',f.db);
+  assert.equal(r.reviews.length,2);assert.equal(r.exactAnchorGroups.length,1);assert.equal(r.exactAnchorGroups[0].mentions.length,2);
+  assert.notEqual(r.reviews[0].reviewer.model,r.reviews[1].reviewer.model);
+});
+test('scope and changed bytes require separate claims; stale submission fails',t=>{
+  const f=fixture(t),a=f.good('claim',f.db,f.e,'scope','a');
+  assert.equal(f.good('claim',f.db,f.e,'scope2','a').status,'claimed');
+  make(f,a);writeFileSync(f.e,'diff\n+ return a + b;\n');
+  assert.match(f.bad('submit',f.db,f.e,a.claimToken,f.result),/fingerprint/);
+});
+test('malformed findings and made up quote rejected',t=>{
+  const f=fixture(t),c=f.good('claim',f.db,f.e,'scope','a');
+  make(f,c,{findings:[{severity:'high',line:2,quote:'something else',message:'wrong'}]});
+  assert.match(f.bad('submit',f.db,f.e,c.claimToken,f.result),/not found/);
+  writeFileSync(f.result,'{bad');f.bad('submit',f.db,f.e,c.claimToken,f.result);
+  assert.equal(f.good('report',f.db).reviews[0].state,'claimed');
+});
+test('atomic same-review concurrent claims; distinct reviewers use separate budget',async t=>{
+  const f=fixture(t,{maxAttempts:2,maxConcurrent:1});
+  const execute=()=>new Promise((ok,bad)=>{
+    const p=spawn(process.execPath,[cli,'claim',f.db,f.e,'scope','a'],{cwd:f.dir});
+    let o='',err='';p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>err+=d);p.on('error',bad);p.on('close',code=>code===0?ok(JSON.parse(o)):bad(Error(err)));
+  });
+  const [a,b]=await Promise.all([execute(),execute()]);
+  assert.deepEqual([a.status,b.status].sort(),['claimed','duplicate']);
+  assert.match(f.bad('claim',f.db,f.e,'scope','b'),/Concurrency/);
+  const c=a.status==='claimed'?a:b;make(f,c);f.good('submit',f.db,f.e,c.claimToken,f.result);
+  const d=f.good('claim',f.db,f.e,'scope','b');assert.equal(d.status,'claimed');
+  assert.match(f.bad('claim',f.db,f.e,'scope2','a'),/Attempt budget/);
+});
+test('expired claims never retry silently and stale results cannot be accepted',async t=>{
+  const f=fixture(t,{leaseSeconds:1});
+  const c=f.good('claim',f.db,f.e,'scope','a');await delay(1200);make(f,c);
+  assert.match(f.bad('submit',f.db,f.e,c.claimToken,f.result),/expired/);
+  assert.equal(f.good('claim',f.db,f.e,'scope','a').state,'expired');
+});
+test('mock adapter only runs with explicit opt-in; result roundtrip',t=>{
+  const f=fixture(t);
+  assert.match(f.bad('run',f.db,f.e,'scope','a','--nope',mock),/allow-external/);
+  assert.equal(f.good('report',f.db).attempts,0);
+  assert.equal(f.good('run',f.db,f.e,'scope','a','--allow-external',mock).status,'completed');
+  assert.equal(f.good('report',f.db).reviews[0].result.findings.length,1);
+});
+test('adapter failure recorded; malicious arguments and paths not interpreted',t=>{
+  const f=fixture(t);
+  const marker=join(f.dir,'marker'), bad=join(f.dir,'bad.mjs');
+  writeFileSync(bad,"throw Error('deliberate');");
+  const nasty='scope; echo unexpected > marker';
+  assert.match(f.bad('run',f.db,f.e,nasty,'a','--allow-external',bad),/Adapter failed/);
+  assert.equal(f.good('report',f.db).reviews[0].state,'failed');
+  assert.throws(()=>readFileSync(marker),/ENOENT/);
+  assert.match(f.bad('run',f.db,f.e,'scope','b','--allow-external','bad.mjs;echo injected'),/trusted/);
+  f.bad('claim',f.db,f.dir,'scope','b'); // directory
+  writeFileSync(f.e,Buffer.from([0,1,2]));assert.match(f.bad('claim',f.db,f.e,'scope','b'),/binary/);
+});
+test('duplicate reviewer config and existing ledger rejected',t=>{
+  const f=fixture(t);
+  f.bad('init',f.db,f.cfg);
+  const p=JSON.parse(readFileSync(f.cfg,'utf8'));p.reviewers[1]={...p.reviewers[0],id:'different'};
+  writeFileSync(f.cfg,JSON.stringify(p));
+  assert.match(f.bad('init',join(f.dir,'another.sqlite'),f.cfg),/Duplicate reviewer profile/);
+});
