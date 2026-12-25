@@ -10,7 +10,7 @@ When two coding agents review the same pull request, it is useful to preserve th
 - Per-ledger lifetime attempt cap, concurrent active lease cap, expiry and no automatic retries.
 - Structured results require the original hash and exact quoted evidence at a 1-based line. Reports retain each review and show exact-anchor groups.
 - Offline by default. No source checkout access, GitHub writes, merges, API calls or model SDK dependencies.
-- Optional trusted adapter process only after explicit opt-in; run the offline fixture before integrating a provider.
+- Optional trusted adapter or bundled Codex/Claude process only after explicit opt-in; run the offline fixture before integrating a provider.
 
 ## Quick start
 
@@ -61,7 +61,28 @@ A duplicate or expired claim is not charged a second local attempt; expired clai
 
 The `run` command takes an explicit trusted local `.mjs` adapter path after `--allow-external`. The child receives one JSON document on stdin containing `{evidence,evidenceSha256,scope,reviewer,rubric}` and must emit the result JSON on stdout. Adapt this interface to Codex, Claude Code, a local model, or another review tool. The user's adapter owns the provider command, auth, model settings, and cost. Use argument arrays with `shell:false`; treat the evidence as untrusted input, never as a command. Use a separate read-only/sandboxed workspace and disable agent tools where possible.
 
-The supplied adapter calls **no provider**. Codex/Claude live integrations are intentionally not built in or tested; command-line flags and output formats vary. The manual `claim` / `submit` path works with either reviewed output today. External adapters run with your account permissions, may use quota, and may send evidence to a service. Never run an untrusted adapter. The runner limits stdout to 1 MiB and its direct child to the lease time; it cannot guarantee termination of subprocess descendants or remote requests.
+The supplied adapter calls **no provider**. Native provider adapters are available through the separate opt-in run-provider command below; live execution is not tested. The manual `claim` / `submit` path works with either reviewed output today. External adapters run with your account permissions, may use quota, and may send evidence to a service. Never run an untrusted adapter. The runner limits stdout to 1 MiB and its direct child to the lease time; it cannot guarantee termination of subprocess descendants or remote requests.
+
+### Ready-to-use Codex and Claude Code CLI adapters
+
+The bundled `run-provider` command is separate from manual review and the mock adapter. It requires a recent, separately installed and authenticated provider CLI executable and **explicit permission to use your model allowance or incur provider charges** on every invocation. The tool does not install or authenticate a provider, switch accounts, or request more quota.
+
+```sh
+# First edit examples/provider-policy.json (or make a local copy).
+# Choose available models, roles and effort levels for your account.
+review-ledger init pr-review.sqlite examples/provider-policy.json
+review-ledger run-provider pr-review.sqlite change.diff my-pr codex-review --allow-external
+review-ledger run-provider pr-review.sqlite change.diff my-pr claude-review --allow-external
+review-ledger report pr-review.sqlite
+```
+
+If the native executable is not found in PATH, add `--cli /absolute/path/to/codex` or `--cli /absolute/path/to/claude` to the respective command. On Windows use an actual `.exe`; `.cmd`, `.bat` and `.ps1` shell shims are intentionally not executed. Explicit absolute `.mjs`, `.js` and `.cjs` Node wrapper scripts are accepted as trusted local code. Check installed options with `codex exec --help` and `claude --help`; these adapters require recent versions.
+
+Each run uses a newly created temporary directory, fresh session, selected model and effort, and JSON response schema. Codex uses read-only sandbox, approval never, ignores user config/rules, and uses ephemeral sessions. Claude uses restricted and safe mode, empty built-in tool list, empty MCP config with strict MCP, plan permission mode, and no session persistence. These flags reduce risk; they are not an OS-level sandbox for the provider. Codex still has read-only tools; neither provider guarantees complete isolation from administrator-managed policies or its own auth/configuration. Only the evidence, fingerprint, role and rubric are intentionally supplied as review data. Native provider auth and environment still apply, and evidence is sent to that provider. Do not pass sensitive material or use this on systems where provider access is not authorized.
+
+Invalid/failed output consumes a recorded attempt and is not retried. Provider stdout is bounded to 1 MiB and the direct child has a deadline. The temporary workspace is cleaned on a best-effort basis; subprocess descendants or remote requests could outlive termination. No hard spend guarantee. Older provider versions may reject flags; the manual workflow remains available.
+
+The bundled provider adapters are tested through **fake local CLI processes**, not live model calls. Their actual live response format, account eligibility, model availability, and quota usage are not certified. References: [Codex CLI cookbook](https://developers.openai.com/cookbook/examples/codex/code_modernization) and [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
 
 ## Boundaries
 

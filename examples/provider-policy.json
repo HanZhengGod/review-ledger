@@ -1,0 +1,22 @@
+{
+  "maxAttempts": 10,
+  "maxConcurrent": 2,
+  "leaseSeconds": 120,
+  "rubric": "Report only actionable defects with original evidence line and quote.",
+  "reviewers": [
+    {
+      "id": "codex-review",
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "role": "correctness"
+    },
+    {
+      "id": "claude-review",
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "medium",
+      "role": "security"
+    }
+  ]
+}

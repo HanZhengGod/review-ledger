@@ -101,3 +101,65 @@ test('duplicate reviewer config and existing ledger rejected',t=>{
   writeFileSync(f.cfg,JSON.stringify(p));
   assert.match(f.bad('init',join(f.dir,'another.sqlite'),f.cfg),/Duplicate reviewer profile/);
 });
+
+const bundledReviewers=[
+  {id:'a',provider:'codex',model:'test-codex',role:'correctness',effort:'medium'},
+  {id:'b',provider:'claude',model:'test-claude',role:'security',effort:'high'}
+];
+const fakeCLI=String.raw`
+import assert from 'node:assert/strict';
+import {readFileSync,readdirSync} from 'node:fs';
+import {join} from 'node:path';
+let input='';for await(const chunk of process.stdin)input+=chunk;
+const args=process.argv.slice(2);
+const codex=args.includes('exec'), get=flag=>args[args.indexOf(flag)+1];
+assert.deepEqual(readdirSync(process.cwd()),['response-schema.json']);
+const schema=JSON.parse(readFileSync(join(process.cwd(),'response-schema.json'),'utf8'));
+assert.deepEqual(schema.required,['evidenceSha256','findings']);
+if(codex){
+  assert.equal(get('-a'),'never');assert.equal(get('--sandbox'),'read-only');
+  assert.equal(get('--cd'),process.cwd());assert.equal(get('--model'),'test-codex');
+  assert.equal(get('-c'),'model_reasoning_effort="medium"');
+  for(const flag of ['--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check','--output-schema'])assert.ok(args.includes(flag),flag);
+}else{
+  assert.equal(get('--model'),'test-claude');assert.equal(get('--effort'),'high');
+  assert.equal(get('--tools'),'');assert.equal(get('--permission-mode'),'plan');
+  assert.deepEqual(JSON.parse(get('--mcp-config')),{mcpServers:{}});
+  assert.deepEqual(JSON.parse(get('--json-schema')),schema);
+  for(const flag of ['--restricted','--safe-mode','--strict-mcp-config','--no-chrome','--no-session-persistence','--disable-slash-commands'])assert.ok(args.includes(flag),flag);
+}
+const data=JSON.parse(input.slice(input.indexOf('\n')+1));
+assert.deepEqual(Object.keys(data).sort(),['evidence','evidenceSha256','role','rubric']);
+assert.equal(data.evidence,'diff\n+ return a - b;\n');
+assert.equal(data.role,codex?'correctness':'security');
+const result={evidenceSha256:data.evidenceSha256,findings:[{severity:'high',line:2,quote:'return a - b;',message:codex?'Incorrect operation':'Potential integrity issue'}]};
+console.log(JSON.stringify(codex?result:{subtype:'success',is_error:false,structured_output:result}));
+`;
+test('bundled Codex and Claude adapter roundtrip through separate fake CLI processes',t=>{
+  const f=fixture(t,{reviewers:bundledReviewers});
+  const fake=join(f.dir,'fake-cli.mjs');writeFileSync(fake,fakeCLI);
+  assert.match(f.bad('run-provider',f.db,f.e,'scope','a','--nope','--cli',fake),/allow-external/);
+  for(const id of ['a','b']){
+    const run=()=>f.good('run-provider',f.db,f.e,'scope',id,'--allow-external','--cli',fake);
+    assert.equal(run().status,'completed');assert.equal(run().status,'duplicate');
+  }
+  const r=f.good('report',f.db);
+  assert.equal(r.attempts,2);assert.equal(r.exactAnchorGroups[0].mentions.length,2);
+});
+test('provider malformed and failed structured responses are rejected, no retry',t=>{
+  const f=fixture(t,{reviewers:bundledReviewers});
+  const fake=join(f.dir,'fake-cli.mjs');
+  writeFileSync(fake,"for await (const c of process.stdin) {} console.log('not JSON');");
+  assert.match(f.bad('run-provider',f.db,f.e,'scope','a','--allow-external','--cli',fake),/invalid JSON/);
+  writeFileSync(fake,"for await (const c of process.stdin) {} console.log(JSON.stringify({subtype:'error',is_error:true}));");
+  assert.match(f.bad('run-provider',f.db,f.e,'scope','b','--allow-external','--cli',fake),/successful structured/);
+  assert.equal(f.good('run-provider',f.db,f.e,'scope','a','--allow-external','--cli',fake).status,'duplicate');
+  assert.ok(f.good('report',f.db).reviews.every(r=>r.state==='failed'));
+});
+test('provider timeout and shell wrappers fail closed',t=>{
+  const f=fixture(t,{reviewers:bundledReviewers,leaseSeconds:1});
+  const fake=join(f.dir,'fake-cli.mjs');writeFileSync(fake,"await new Promise(r=>setTimeout(r,15000));");
+  assert.match(f.bad('run-provider',f.db,f.e,'scope','a','--allow-external','--cli',fake),/timed out|stdin failed/);
+  const wrapper=join(f.dir,'fake.cmd');writeFileSync(wrapper,'echo should not run');
+  assert.match(f.bad('run-provider',f.db,f.e,'scope','b','--allow-external','--cli',wrapper),/Shell wrappers/);
+});

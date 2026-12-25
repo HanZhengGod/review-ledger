@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { initialize, policy, readJSON, readText, claim, submit, report, markFailed } from '../lib/ledger.mjs';
 import { spawn } from 'node:child_process';
+import { runProvider } from '../lib/providers.mjs';
 import { resolve, extname } from 'node:path';
 
-const usage='review-ledger init LEDGER POLICY.json\nreview-ledger claim LEDGER EVIDENCE SCOPE REVIEWER\nreview-ledger submit LEDGER EVIDENCE CLAIM_TOKEN RESULT.json\nreview-ledger run LEDGER EVIDENCE SCOPE REVIEWER --allow-external TRUSTED_ADAPTER.mjs\nreview-ledger report LEDGER\n';
+const usage='review-ledger init LEDGER POLICY.json\nreview-ledger claim LEDGER EVIDENCE SCOPE REVIEWER\nreview-ledger submit LEDGER EVIDENCE CLAIM_TOKEN RESULT.json\nreview-ledger run LEDGER EVIDENCE SCOPE REVIEWER --allow-external TRUSTED_ADAPTER.mjs\nreview-ledger run-provider LEDGER EVIDENCE SCOPE REVIEWER --allow-external [--cli ABSOLUTE_EXECUTABLE]\nreview-ledger report LEDGER\n';
 function expect(args,n) {if(args.length!==n)throw Error('Wrong argument count');}
 function print(obj){console.log(JSON.stringify(obj,null,2));}
 async function execute(script,payload,seconds) {
@@ -46,6 +47,16 @@ async function main(){
       if(c.status!=='claimed'){print(c);break;}
       try{
         const result=await execute(args[5],{evidence:e.text,evidenceSha256:e.sha256,scope:args[2],reviewer:c.reviewer,rubric:c.rubric},c.leaseSeconds);
+        print(submit(args[0],readText(args[1]),c.claimToken,result));
+      }catch(err){markFailed(args[0],c.claimToken);throw err;}
+      break;
+    }
+    case 'run-provider':{
+      if(![5,7].includes(args.length) || args[4]!=='--allow-external' || (args.length===7 && args[5]!=='--cli'))throw Error('Provider execution requires --allow-external; optional --cli absolute path');
+      const e=readText(args[1]), c=claim(args[0],e,args[2],args[3]);
+      if(c.status!=='claimed'){print(c);break;}
+      try {
+        const result=await runProvider(c,e,args[6]);
         print(submit(args[0],readText(args[1]),c.claimToken,result));
       }catch(err){markFailed(args[0],c.claimToken);throw err;}
       break;
