@@ -95,3 +95,5 @@ Quote matching checks provenance, **not correctness**. Shared exact anchors do n
 `npm test` runs the CLI against disposable fixtures, including concurrent claims, scope changes, malformed results, stale leases and an opt-in mock adapter. No network or API credentials needed.
 
 MIT licensed. Contributions and reproducible bug reports welcome.
+
+A failed adapter is not retried. On a deadline or pipe failure the runner attempts to forcibly stop the direct child and waits briefly for closure. It does not guarantee cancellation of descendant processes, remote work or provider billing. An unsubmitted expired claim appears as `expired` in reports without mutating the audit record.

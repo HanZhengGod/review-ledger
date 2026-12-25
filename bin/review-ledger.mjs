@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { initialize, policy, readJSON, readText, claim, submit, report, markFailed } from '../lib/ledger.mjs';
-import { spawn } from 'node:child_process';
-import { runProvider } from '../lib/providers.mjs';
+import { invoke, runProvider } from '../lib/providers.mjs';
 import { resolve, extname } from 'node:path';
 
 const usage='review-ledger init LEDGER POLICY.json\nreview-ledger claim LEDGER EVIDENCE SCOPE REVIEWER\nreview-ledger submit LEDGER EVIDENCE CLAIM_TOKEN RESULT.json\nreview-ledger run LEDGER EVIDENCE SCOPE REVIEWER --allow-external TRUSTED_ADAPTER.mjs\nreview-ledger run-provider LEDGER EVIDENCE SCOPE REVIEWER --allow-external [--cli ABSOLUTE_EXECUTABLE]\nreview-ledger report LEDGER\n';
@@ -12,23 +11,8 @@ async function execute(script,payload,seconds) {
   // No shell, flags, evaluation or commands derived from evidence. The adapter is
   // explicitly trusted code and may spend provider quota or access the file system.
   readText(script);
-  return new Promise((ok,bad)=>{
-    const cp=spawn(process.execPath,[resolve(script)],{shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
-    let size=0,buf=[],done=false;
-    const finish=(err,out)=>{if(done)return;done=true;clearTimeout(timer);err?bad(err):ok(out);};
-    const stop=err=>{cp.kill();finish(err);};
-    const timer=setTimeout(()=>stop(Error('Adapter timed out')),Math.max(1,seconds*1000-200));
-    cp.stdout.on('data',d=>{size+=d.length;if(size>1024*1024)return stop(Error('Adapter response too large'));buf.push(d);});
-    cp.stderr.on('data',()=>{}); // never print provider logs or credentials
-    cp.on('error',e=>finish(e));
-    cp.on('close',code=>{
-      if(done)return;
-      if(code!==0)return finish(Error('Adapter failed with code '+code));
-      try{finish(null,JSON.parse(Buffer.concat(buf).toString('utf8')));}catch(e){finish(Error('Adapter returned invalid JSON'));}
-    });
-    cp.stdin.on('error',e=>finish(e));
-    cp.stdin.end(JSON.stringify(payload));
-  });
+  const raw=await invoke(process.execPath,[resolve(script)],undefined,JSON.stringify(payload),Math.max(1,seconds*1000-200),'Adapter');
+  try{return JSON.parse(raw);}catch{throw Error('Adapter returned invalid JSON');}
 }
 async function main(){
   const [cmd,...args]=process.argv.slice(2);

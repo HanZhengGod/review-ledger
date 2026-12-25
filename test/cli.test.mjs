@@ -74,6 +74,7 @@ test('expired claims never retry silently and stale results cannot be accepted',
   const c=f.good('claim',f.db,f.e,'scope','a');await delay(1200);make(f,c);
   assert.match(f.bad('submit',f.db,f.e,c.claimToken,f.result),/expired/);
   assert.equal(f.good('claim',f.db,f.e,'scope','a').state,'expired');
+  const report=f.good('report',f.db);assert.equal(report.reviews[0].state,'expired');assert.equal(report.attempts,1);assert.equal(report.reviews[0].ended,null);
 });
 test('mock adapter only runs with explicit opt-in; result roundtrip',t=>{
   const f=fixture(t);
@@ -162,4 +163,16 @@ test('provider timeout and shell wrappers fail closed',t=>{
   assert.match(f.bad('run-provider',f.db,f.e,'scope','a','--allow-external','--cli',fake),/timed out|stdin failed/);
   const wrapper=join(f.dir,'fake.cmd');writeFileSync(wrapper,'echo should not run');
   assert.match(f.bad('run-provider',f.db,f.e,'scope','b','--allow-external','--cli',wrapper),/Shell wrappers/);
+});
+
+for(const brokenPipe of [true,false])test('trusted adapter stops direct child: '+(brokenPipe?'closed stdin':'deadline'),t=>{
+  const f=fixture(t,{leaseSeconds:brokenPipe?5:2}),adapter=join(f.dir,'test-adapter.mjs'),marker=join(f.dir,'pid');
+  writeFileSync(f.e,'x'.repeat(1700000));
+  writeFileSync(adapter,"import fs from 'node:fs';fs.writeFileSync(new URL('./pid',import.meta.url),String(process.pid));process.on('SIGTERM',()=>{});"+(brokenPipe?"process.stdin.destroy();try{fs.closeSync(0)}catch{};":"process.stdin.resume();")+"setTimeout(()=>{},10000);");
+  const args=['run',f.db,f.e,'scope','a','--allow-external',adapter];
+  const r=spawnSync(process.execPath,[cli,...args],{cwd:f.dir,encoding:'utf8',timeout:8000});
+  assert.equal(r.error,undefined);assert.equal(r.status,1);
+  assert.match(r.stderr,brokenPipe && process.platform!=='win32'?/stdin failed/:/stdin failed|timed out/);
+  const pid=Number(readFileSync(marker,'utf8'));assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+  assert.equal(f.good(...args).state,'failed');assert.equal(f.good('report',f.db).attempts,1);
 });
